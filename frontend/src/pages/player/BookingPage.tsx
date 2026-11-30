@@ -90,9 +90,9 @@ export function BookingPage() {
             onChange={(event) => setSelectedArea(event.target.value)}
             className="h-[42px] rounded-full border border-white/30 bg-white/10 px-4 text-sm font-semibold text-white backdrop-blur transition hover:bg-white/20 focus:outline-none focus:ring-2 focus:ring-white/50"
           >
-            <option className="text-slate-900" value="all">Tất cả khu vực</option>
+            <option className="bg-white text-slate-900" value="all">Tất cả khu vực</option>
             {areaOptions.map((area) => (
-              <option className="text-slate-900" key={area} value={area}>
+              <option className="bg-white text-slate-900" key={area} value={area}>
                 {area}
               </option>
             ))}
@@ -102,7 +102,7 @@ export function BookingPage() {
             min={new Date().toISOString().slice(0, 10)}
             value={bookingDate}
             onChange={(event) => setBookingDate(event.target.value)}
-            className="h-[42px] rounded-full border border-white/30 bg-white/10 px-4 text-sm font-semibold text-white backdrop-blur transition hover:bg-white/20 focus:outline-none focus:ring-2 focus:ring-white/50"
+            className="h-[42px] rounded-full border border-white/30 bg-white/10 px-4 text-sm font-semibold text-white [color-scheme:dark] backdrop-blur transition hover:bg-white/20 focus:outline-none focus:ring-2 focus:ring-white/50"
             aria-label="Ngày đặt sân"
           />
           <button

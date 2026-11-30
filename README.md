@@ -28,6 +28,8 @@ npm test                # Chạy kiểm thử tự động (Vitest)
 ```
 
 ## Tài khoản Demo có sẵn (Synthetic)
-- **Chủ sân (`PITCH_OWNER`):** `owner@soccerbooker.vn` / `Demo@123`
-- **Khách hàng (`CLIENT`):** `client@soccerbooker.vn` / `Demo@123`
+- **Chủ sân 1 (`PITCH_OWNER` — Cụm Bách Khoa & 4 cụm khác):** `owner@soccerbooker.vn` / `Demo@123`
+- **Chủ sân 2 (`PITCH_OWNER` — Cụm Hoàng Mai & 4 cụm khác):** `owner2@soccerbooker.vn` / `Demo@123`
+- **Khách hàng 1 (`CLIENT`):** `client@soccerbooker.vn` / `Demo@123`
+- **Khách hàng 2 (`CLIENT`):** `client2@soccerbooker.vn` / `Demo@123`
 *(Hoặc bấm nút điền nhanh tài khoản Demo ngay tại trang Đăng nhập).*

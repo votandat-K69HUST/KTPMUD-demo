@@ -332,7 +332,7 @@ export function PlayerBookingHistory({
                   min={todayIso()}
                   value={rescheduleDate}
                   onChange={(event) => setRescheduleDate(event.target.value)}
-                  className="h-11 w-full rounded-lg border border-slate-300 px-3 text-sm outline-none focus:border-emerald-500"
+                  className="h-11 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-900 outline-none focus:border-emerald-500"
                   required
                 />
               </label>
@@ -342,10 +342,10 @@ export function PlayerBookingHistory({
                 <select
                   value={rescheduleTimeSlotId}
                   onChange={(event) => setRescheduleTimeSlotId(Number(event.target.value))}
-                  className="h-11 w-full rounded-lg border border-slate-300 px-3 text-sm outline-none focus:border-emerald-500"
+                  className="h-11 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-900 outline-none focus:border-emerald-500"
                 >
                   {timeSlotOptions.map((slot) => (
-                    <option key={slot.id} value={slot.id}>
+                    <option key={slot.id} value={slot.id} className="bg-white text-slate-900">
                       {slot.label}
                     </option>
                   ))}
