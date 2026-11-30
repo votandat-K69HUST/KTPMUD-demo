@@ -1,0 +1,1 @@
+import{a as e,n as t}from"./jsx-runtime-Bg_NI1en.js";import{t as n}from"./AuthContext-C1YKLIrg.js";var r=e(t(),1);function i(){let e=(0,r.useContext)(n);if(e===void 0)throw Error(`useAuthContext must be used within an AuthProvider. Make sure to wrap your app with <AuthProvider>`);return e}export{i as t};
