@@ -234,6 +234,13 @@
    - `ResetPasswordPage`: thêm link quay lại `/forgot-password` & `/login` khi thiếu token.
 4. **Kiểm thử hồi quy toàn hệ thống:** Cập nhật & bổ sung test cho phân quyền `ownerUserId`, Thêm/Sửa Khu sân & Sân con, Đổi mật khẩu Client, `DateSelector`, rồi chạy `tsc -b`, toàn bộ Vitest và `npm run build`.
 
+---
+
+## Trạng thái xử lý các lỗi (`Cập nhật 01/12/2026`)
+- ✅ **Toàn bộ 13 mục lỗi & yêu cầu UX ở trên (#1 → #13) đã được khắc phục đồng bộ** (kèm bổ sung thông báo `DEPOSIT_CONFIRMED` cho Khách hàng, chuẩn hóa ngày địa phương `yyyy-MM-dd`, và đồng bộ `auth:unauthorized` giữa `apiClient` & `AuthProvider`).
+- ✅ **Kiểm chứng sau khi sửa:** `tsc --noEmit` (`0` lỗi), `Vitest` (**24/24 files, 202/202 tests PASS**), `npm run build` (**2.17 MB** `dist/`).
+
+
 
 
 

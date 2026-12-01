@@ -73,11 +73,11 @@
 - [ ] Cập nhật `README.md` và mở **PR mới** (sau khi PR #1 đã merge).
 
 ### 📌 ĐỢT 3 — TUẦN 14 (Hạn `07/12/2026 23:59`) — Bảo mật & Đánh giá AI
-- [ ] Bổ sung tab **Đổi mật khẩu** cho Khách hàng (`CLIENT`) tại `/#/profile` (`ProfilePage.tsx`) kết nối `PATCH /users/me/password`.
-- [ ] Cải thiện UX tách vai trò `PITCH_OWNER` khi đặt sân & nút `"Chuyển sau (Giữ 4h)"` trên `CheckoutPage.tsx` (đổi nhãn rõ hơn thành `"Thanh toán sau (Giữ 4h)"`, hiển thị cảnh báo/badge vai trò đang đăng nhập và link quay lại `/#/admin` cho Chủ sân).
-- [ ] Kiểm tra bảo mật & an toàn dữ liệu (phân quyền `CLIENT` / `PITCH_OWNER` trên UI & adapter, Zod validation, rà soát Zero PII/PHI, quét secret, tối ưu bundle/render).
-- [ ] Viết báo cáo bảo mật, hiệu năng & đánh giá sử dụng AI (Ch.9–10) trong `report/`.
-- [ ] Cập nhật `README.md` và mở **PR mới**.
+- [x] Bổ sung tab **Đổi mật khẩu** cho Khách hàng (`CLIENT`) tại `/#/profile` (`ProfilePage.tsx`) kết nối `PATCH /users/me/password`.
+- [x] Cải thiện UX tách vai trò `PITCH_OWNER` khi đặt sân & nút `"Chuyển sau (Giữ 4h)"` trên `CheckoutPage.tsx` (đổi nhãn rõ hơn thành `"Thanh toán sau (Giữ 4h)"`, hiển thị cảnh báo/badge vai trò đang đăng nhập và link quay lại `/#/admin` cho Chủ sân).
+- [x] Kiểm tra bảo mật & an toàn dữ liệu (phân quyền `CLIENT` / `PITCH_OWNER` & tách `ownerUserId` chống IDOR, Zod validation, rà soát Zero PII/PHI, quét secret, tối ưu bundle/render).
+- [x] Viết báo cáo bảo mật, hiệu năng & đánh giá sử dụng AI (`submission/Security_Performance_AI_Report.md` → `report/`).
+- [x] Cập nhật `README.md` và đồng bộ nộp bài.
 
 ### 📌 ĐỢT 4 — TUẦN 15 (Hạn `14/12/2026 23:59`) — Review chéo, Code Freeze & Video Demo
 - [ ] Peer review 1 nhóm khác trên `fossbk-spec/ktpmud-project` và lưu lại link/nội dung nhận xét.

@@ -271,9 +271,16 @@ const VALID_SKILL_LEVELS: MatchPostSkillLevel[] = ["FUN", "AVERAGE", "GOOD", "HA
 const VALID_COST_SPLITS: MatchPostCostSplit[] = ["50_50", "60_40", "70_30", "LOSER_PAYS", "NEGOTIABLE"];
 const VALID_MATCH_STATUSES: MatchPostStatus[] = ["OPEN", "MATCHED", "CLOSED"];
 
+function getLocalTodayStr(date = new Date()): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
 function createDefaultMatchPosts(today: string, nowIso: string): StoredMatchPost[] {
-  const tomorrow = new Date(Date.now() + 24 * 3600 * 1000).toISOString().slice(0, 10);
-  const twoDaysLater = new Date(Date.now() + 2 * 24 * 3600 * 1000).toISOString().slice(0, 10);
+  const tomorrow = getLocalTodayStr(new Date(Date.now() + 24 * 3600 * 1000));
+  const twoDaysLater = getLocalTodayStr(new Date(Date.now() + 2 * 24 * 3600 * 1000));
   return [
     {
       id: 1,
@@ -432,7 +439,7 @@ function createDefaultMatchPosts(today: string, nowIso: string): StoredMatchPost
 }
 
 function createInitialDb(): StaticDatabase {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = getLocalTodayStr();
   const nowIso = new Date().toISOString();
   const fourHoursLater = new Date(Date.now() + 4 * 3600 * 1000).toISOString();
 
@@ -691,7 +698,7 @@ function loadDb(): StaticDatabase {
     }
     let migrated = false;
     if (!Array.isArray(parsed.matchPosts)) {
-      const today = new Date().toISOString().slice(0, 10);
+      const today = getLocalTodayStr();
       const nowIso = new Date().toISOString();
       parsed.matchPosts = createDefaultMatchPosts(today, nowIso);
       parsed.seq = {
@@ -932,16 +939,16 @@ function isBookingInTimeRange(
   endDate: string | null,
 ): boolean {
   if (!timeRange || timeRange === "all") return true;
-  const todayStr = new Date().toISOString().slice(0, 10);
+  const todayStr = getLocalTodayStr();
   if (timeRange === "today") {
     return bookingDate === todayStr;
   }
   if (timeRange === "7d") {
-    const from = new Date(Date.now() - 6 * 24 * 3600 * 1000).toISOString().slice(0, 10);
+    const from = getLocalTodayStr(new Date(Date.now() - 6 * 24 * 3600 * 1000));
     return bookingDate >= from;
   }
   if (timeRange === "30d") {
-    const from = new Date(Date.now() - 29 * 24 * 3600 * 1000).toISOString().slice(0, 10);
+    const from = getLocalTodayStr(new Date(Date.now() - 29 * 24 * 3600 * 1000));
     return bookingDate >= from;
   }
   if (timeRange === "custom") {
@@ -1138,7 +1145,7 @@ export const localMockAdapter: AxiosAdapter = async (config) => {
   const availMatch = pathname.match(/^\/player\/venues\/(\d+)\/availability$/);
   if (method === "GET" && availMatch) {
     const venueId = Number(availMatch[1]);
-    const dateStr = params.get("date") || new Date().toISOString().slice(0, 10);
+    const dateStr = params.get("date") || getLocalTodayStr();
     const venue = db.venues.find((v) => v.id === venueId);
     if (!venue) makeError(config, 404, "Không tìm thấy cụm sân.");
 
@@ -1908,7 +1915,7 @@ export const localMockAdapter: AxiosAdapter = async (config) => {
         .filter((v) => !currentUser || v.ownerUserId === currentUser.id)
         .map((v) => v.id),
     );
-    const dateStr = params.get("date") || new Date().toISOString().slice(0, 10);
+    const dateStr = params.get("date") || getLocalTodayStr();
     const venueIdParam = params.get("venueId");
     const filterVenueId = venueIdParam && venueIdParam !== "ALL" && venueIdParam !== "all" ? Number(venueIdParam) : null;
     const activeStatuses = new Set(["PENDING", "WAITING_FOR_DEPOSIT", "CONFIRMED", "COMPLETED", "NO_SHOW"]);
@@ -1975,6 +1982,18 @@ export const localMockAdapter: AxiosAdapter = async (config) => {
     if (booking.status === "CONFIRMED") {
       booking.depositReportStatus = "CONFIRMED";
       booking.expiresAt = null;
+      db.notifications.unshift({
+        id: db.seq.notification++,
+        userId: booking.userId,
+        type: "DEPOSIT_CONFIRMED",
+        title: "Chủ sân đã xác nhận cọc",
+        message: `Đơn ${booking.bookingCode} đã được xác nhận cọc.`,
+        targetType: "BOOKING",
+        targetId: String(booking.id),
+        read: false,
+        createdAt: new Date().toISOString(),
+        readAt: null,
+      });
     } else if (booking.status === "REJECTED") {
       booking.depositReportStatus = "REJECTED";
       booking.expiresAt = null;

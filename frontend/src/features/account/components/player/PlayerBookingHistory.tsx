@@ -1,4 +1,5 @@
 import { Calendar, CheckCircle, Clock, CreditCard, Download, Filter, Loader2, Star } from "lucide-react";
+import { format } from "date-fns";
 import { useNavigate } from "react-router-dom";
 import type { PlayerBookingHistoryItem } from "../../types/account.types";
 import { type FormEvent, useState } from "react";
@@ -30,7 +31,7 @@ const timeSlotOptions = [
   { id: 6, label: "20:30 - 22:00", startTime: "20:30" },
 ];
 
-const todayIso = () => new Date().toISOString().slice(0, 10);
+const todayIso = () => format(new Date(), "yyyy-MM-dd");
 
 export function PlayerBookingHistory({
   showHistory,

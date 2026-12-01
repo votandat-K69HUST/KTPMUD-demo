@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { format } from "date-fns";
 import apiClient from "@/shared/api/apiClient";
 import { useVenueContext as useFacilityContext } from "../../venue/hooks/useVenueContext";
 import type { FieldScheduleRow, PitchScheduleDto, ScheduleSlot } from "../types/booking.types";
@@ -80,7 +81,7 @@ export function useFieldSchedule() {
   } = useFacilityContext();
 
   const [selectedDate, setSelectedDate] = useState<string>(() => {
-    return new Date().toISOString().split("T")[0];
+    return format(new Date(), "yyyy-MM-dd");
   });
   const [viewMode, setViewMode] = useState<ScheduleViewMode>("day");
 
