@@ -881,13 +881,28 @@ export function createCompatRouter(pool) {
   router.get("/admin/activity-logs", requireAuth, requireRole("PITCH_OWNER"), async (_req, res, next) => {
     try {
       const { rows } = await pool.query(
-        `SELECT al.audit_log_id AS id, u.full_name AS "actorName", al.action,
-                al.entity_type AS "entityType", al.reason AS description, al.created_at AS "createdAt"
+        `SELECT al.audit_log_id AS id,
+                COALESCE(u.full_name, 'Hệ thống') AS "userName",
+                COALESCE(u.full_name, 'Hệ thống') AS "actorName",
+                al.action AS "actionType",
+                al.entity_type AS "targetType",
+                al.entity_type AS "entityType",
+                al.entity_id AS "targetId",
+                al.reason AS description,
+                al.created_at AS "createdAt"
          FROM audit_logs al
          LEFT JOIN users u ON u.user_id = al.actor_user_id
          ORDER BY al.created_at DESC LIMIT 20`
       );
-      return res.json({ content: rows, totalPages: 1, totalElements: rows.length });
+      return res.json({
+        content: rows.map((r) => ({
+          ...r,
+          id: Number(r.id),
+          targetId: r.targetId !== null && r.targetId !== undefined ? Number(r.targetId) : null,
+        })),
+        totalPages: 1,
+        totalElements: rows.length,
+      });
     } catch (err) {
       return next(err);
     }
