@@ -382,7 +382,7 @@ export function createCompatRouter(pool) {
                 b.booking_date::text AS "bookingDate",
                 ts.start_time::text AS "startTime",
                 ts.end_time::text AS "endTime",
-                b.pitch_price::float AS "totalPrice",
+                (b.pitch_price + COALESCE((SELECT SUM(bs.total_price) FROM booking_services bs WHERE bs.booking_id = b.booking_id), 0))::float AS "totalPrice",
                 b.deposit_amount::float AS "depositAmount",
                 b.status,
                 b.expires_at AS "expiresAt",
@@ -702,7 +702,7 @@ export function createCompatRouter(pool) {
                 b.booking_date::text AS "bookingDate",
                 ts.start_time::text AS "startTime",
                 ts.end_time::text AS "endTime",
-                b.pitch_price::float AS "totalPrice",
+                (b.pitch_price + COALESCE((SELECT SUM(bs.total_price) FROM booking_services bs WHERE bs.booking_id = b.booking_id), 0))::float AS "totalPrice",
                 b.deposit_amount::float AS "depositAmount",
                 b.status,
                 b.expires_at AS "expiresAt",
@@ -1135,7 +1135,7 @@ export function createCompatRouter(pool) {
       const { rows } = await pool.query(
         `SELECT b.booking_id AS id, u.full_name AS "customerName", p.pitch_name AS "fieldName",
                 CONCAT(ts.start_time::text, ' - ', b.booking_date::text) AS "bookingTime",
-                b.pitch_price::float AS price, b.status
+                (b.pitch_price + COALESCE((SELECT SUM(bs.total_price) FROM booking_services bs WHERE bs.booking_id = b.booking_id), 0))::float AS price, b.status
          FROM bookings b
          JOIN pitches p ON p.pitch_id = b.pitch_id
          JOIN pitch_complexes pc ON pc.complex_id = p.complex_id
