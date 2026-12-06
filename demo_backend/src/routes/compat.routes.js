@@ -923,5 +923,53 @@ export function createCompatRouter(pool) {
     return res.json({ success: true });
   });
 
+  router.patch("/notifications/:notificationId/read", requireAuth, (_req, res) => {
+    return res.json({ success: true });
+  });
+
+  router.put("/admin/venues/:venueId", requireAuth, requireRole("PITCH_OWNER"), async (req, res, next) => {
+    try {
+      const venueId = Number(req.params.venueId);
+      const { name, address, district, province, description, latitude, longitude } = req.body || {};
+      const { rows } = await pool.query(
+        `UPDATE pitch_complexes
+         SET complex_name = COALESCE($1, complex_name),
+             address_line = COALESCE($2, address_line),
+             district = COALESCE($3, district),
+             province = COALESCE($4, province),
+             description = COALESCE($5, description),
+             latitude = COALESCE($6, latitude),
+             longitude = COALESCE($7, longitude),
+             updated_at = NOW()
+         WHERE complex_id = $8 AND owner_user_id = $9
+         RETURNING complex_id AS id, complex_name AS name, address_line AS address, district, province, description, latitude, longitude`,
+        [name || null, address || null, district || null, province || null, description || null, latitude ?? null, longitude ?? null, venueId, req.user.userId]
+      );
+      if (rows.length === 0) {
+        throw new AppError(404, "VENUE_NOT_FOUND", "Không tìm thấy cụm sân thuộc quyền quản lý của bạn");
+      }
+      return res.json({ ...rows[0], id: Number(rows[0].id) });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  router.delete("/admin/venues/:venueId", requireAuth, requireRole("PITCH_OWNER"), async (req, res, next) => {
+    try {
+      const venueId = Number(req.params.venueId);
+      const { rowCount } = await pool.query(
+        `UPDATE pitch_complexes SET status = 'INACTIVE', updated_at = NOW()
+         WHERE complex_id = $1 AND owner_user_id = $2`,
+        [venueId, req.user.userId]
+      );
+      if (rowCount === 0) {
+        throw new AppError(404, "VENUE_NOT_FOUND", "Không tìm thấy cụm sân thuộc quyền quản lý của bạn");
+      }
+      return res.status(204).send();
+    } catch (err) {
+      return next(err);
+    }
+  });
+
   return router;
 }

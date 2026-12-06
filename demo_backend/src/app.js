@@ -10,6 +10,7 @@ import { createOwnerBookingsRouter } from "./routes/ownerBookings.routes.js";
 import { createReviewsCommentsRouter } from "./routes/reviewsComments.routes.js";
 import { createOwnerRevenueRouter } from "./routes/ownerRevenue.routes.js";
 import { createCompatRouter } from "./routes/compat.routes.js";
+import { createMatchPostsRouter } from "./routes/matchPosts.routes.js";
 import { errorHandler } from "./middleware/errorHandler.js";
 
 export function createApp(pool) {
@@ -56,6 +57,7 @@ export function createApp(pool) {
 
   // Frontend Compatibility Adapter Routes (backed 100% by PostgreSQL Neon DB)
   app.use("/api/v1", createCompatRouter(pool));
+  app.use("/api/v1", createMatchPostsRouter(pool));
 
   app.use(errorHandler);
   return app;
