@@ -19,6 +19,61 @@ function mapPitchTypeToDb(feType) {
   return "7v7";
 }
 
+function buildWeeklySlotPriceArrays(tsRows, slotPrices = []) {
+  const slotIds = [];
+  const dows = [];
+  const prices = [];
+  for (let idx = 0; idx < tsRows.length; idx++) {
+    const tid = Number(tsRows[idx].time_slot_id);
+    const sp =
+      slotPrices.find(
+        (item) =>
+          (item?.timeSlotId !== undefined && Number(item.timeSlotId) === tid) ||
+          (item?.slotNumber !== undefined && Number(item.slotNumber) === idx + 1)
+      ) ||
+      slotPrices[idx] ||
+      {};
+    const weekdayPrice = Number(sp.weekdayPrice ?? 400000);
+    const weekendPrice = Number(sp.weekendPrice ?? sp.weekdayPrice ?? 500000);
+    for (let dow = 1; dow <= 7; dow++) {
+      slotIds.push(tid);
+      dows.push(dow);
+      prices.push(dow >= 6 ? weekendPrice : weekdayPrice);
+    }
+  }
+  return { dows, slotIds, prices };
+}
+
+async function insertBookingServices(client, bookingId, complexId, servicesInput) {
+  if (!Array.isArray(servicesInput) || servicesInput.length === 0) return 0;
+  let total = 0;
+  for (const item of servicesInput) {
+    const serviceId = Number(item?.serviceId);
+    const qty = Number(item?.quantity || 0);
+    if (!serviceId || qty <= 0) continue;
+
+    const { rows: svcRows } = await client.query(
+      `SELECT service_id, name, unit, price FROM venue_services
+       WHERE service_id = $1 AND complex_id = $2 AND status = 'ACTIVE'`,
+      [serviceId, Number(complexId)]
+    );
+    if (svcRows.length === 0) {
+      throw new AppError(400, "INVALID_SERVICE", `Dịch vụ #${serviceId} không hợp lệ cho cụm sân này`);
+    }
+    const svc = svcRows[0];
+    const unitPrice = Number(svc.price);
+    const lineTotal = unitPrice * qty;
+    total += lineTotal;
+
+    await client.query(
+      `INSERT INTO booking_services (booking_id, service_id, service_name, unit, unit_price, quantity, total_price)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [bookingId, serviceId, svc.name, svc.unit, unitPrice, qty, lineTotal]
+    );
+  }
+  return total;
+}
+
 export function createCompatRouter(pool) {
   const router = express.Router();
 
@@ -265,13 +320,14 @@ export function createCompatRouter(pool) {
       const bookingDate = String(req.body.bookingDate);
       const timeSlotId = Number(req.body.timeSlotId);
       const clientNote = req.body.clientNote || null;
+      const servicesInput = Array.isArray(req.body?.services) ? req.body.services : [];
 
       const dt = new Date(`${bookingDate}T00:00:00Z`);
       const isoDow = dt.getUTCDay() === 0 ? 7 : dt.getUTCDay();
 
       const { rows: ctxRows } = await pool.query(
         `SELECT p.pitch_id, p.pitch_name, p.status, p.deposit_amount,
-                pc.owner_user_id, pc.complex_name,
+                pc.complex_id, pc.owner_user_id, pc.complex_name,
                 pws.price AS weekly_price, ts.start_time, ts.end_time,
                 psb.slot_block_id,
                 oba.bank_account_id, oba.bank_name, oba.account_number,
@@ -303,49 +359,58 @@ export function createCompatRouter(pool) {
       const depositAmount = Math.min(Number(ctx.deposit_amount || Math.round(pitchPrice * 0.3)), pitchPrice);
       const bookingCode = `SB-${bookingDate.replace(/-/g, "")}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
 
-      const { rows: bRows } = await pool.query(
-        `WITH inserted AS (
-           INSERT INTO bookings (
-             booking_code, client_user_id, pitch_id, booking_date, time_slot_id,
-             status, pitch_price, deposit_amount, bank_account_id,
-             bank_name_snapshot, account_number_snapshot, account_holder_snapshot,
-             transfer_instruction_snapshot, client_note, expires_at
+      const { b, servicesTotal } = await withTransaction(pool, async (client) => {
+        const { rows: bRows } = await client.query(
+          `WITH inserted AS (
+             INSERT INTO bookings (
+               booking_code, client_user_id, pitch_id, booking_date, time_slot_id,
+               status, pitch_price, deposit_amount, bank_account_id,
+               bank_name_snapshot, account_number_snapshot, account_holder_snapshot,
+               transfer_instruction_snapshot, client_note, expires_at
+             )
+             VALUES (
+               $1, $2, $3, $4::date, $5,
+               'WAITING_FOR_DEPOSIT', $6, $7, $8,
+               $9, $10, $11, $12, $13, CURRENT_TIMESTAMP + INTERVAL '4 hours'
+             )
+             RETURNING *
+           ),
+           hist AS (
+             INSERT INTO booking_status_history (booking_id, old_status, new_status, changed_by, reason)
+             SELECT booking_id, NULL, 'WAITING_FOR_DEPOSIT', $2, 'Đặt sân giữ chỗ 4 giờ' FROM inserted
+           ),
+           aud AS (
+             INSERT INTO audit_logs (actor_user_id, action, entity_type, entity_id, reason)
+             SELECT $2, 'CREATE_BOOKING', 'BOOKING', booking_id, $14 FROM inserted
            )
-           VALUES (
-             $1, $2, $3, $4::date, $5,
-             'WAITING_FOR_DEPOSIT', $6, $7, $8,
-             $9, $10, $11, $12, $13, CURRENT_TIMESTAMP + INTERVAL '4 hours'
-           )
-           RETURNING *
-         ),
-         hist AS (
-           INSERT INTO booking_status_history (booking_id, old_status, new_status, changed_by, reason)
-           SELECT booking_id, NULL, 'WAITING_FOR_DEPOSIT', $2, 'Đặt sân giữ chỗ 4 giờ' FROM inserted
-         ),
-         aud AS (
-           INSERT INTO audit_logs (actor_user_id, action, entity_type, entity_id, reason)
-           SELECT $2, 'CREATE_BOOKING', 'BOOKING', booking_id, $14 FROM inserted
-         )
-         SELECT * FROM inserted`,
-        [
-          bookingCode,
-          req.user.userId,
-          pitchId,
-          bookingDate,
-          timeSlotId,
-          pitchPrice,
-          depositAmount,
-          ctx.bank_account_id || null,
-          ctx.bank_name || "MB Bank",
-          ctx.account_number || "0389999888",
-          ctx.account_holder || "CHU SAN DEMO SOCCER BOOKER",
-          ctx.transfer_instruction || `Chuyển khoản cọc kèm nội dung: ${bookingCode}`,
-          clientNote,
-          `Tạo đơn ${bookingCode}`,
-        ]
-      );
+           SELECT * FROM inserted`,
+          [
+            bookingCode,
+            req.user.userId,
+            pitchId,
+            bookingDate,
+            timeSlotId,
+            pitchPrice,
+            depositAmount,
+            ctx.bank_account_id || null,
+            ctx.bank_name || "MB Bank",
+            ctx.account_number || "0389999888",
+            ctx.account_holder || "CHU SAN DEMO SOCCER BOOKER",
+            ctx.transfer_instruction || `Chuyển khoản cọc kèm nội dung: ${bookingCode}`,
+            clientNote,
+            `Tạo đơn ${bookingCode}`,
+          ]
+        );
+        const insertedBooking = bRows[0];
+        const svcTotal = await insertBookingServices(
+          client,
+          Number(insertedBooking.booking_id),
+          ctx.complex_id,
+          servicesInput
+        );
+        return { b: insertedBooking, servicesTotal: svcTotal };
+      });
 
-      const b = bRows[0];
       return res.status(201).json({
         id: Number(b.booking_id),
         bookingId: Number(b.booking_id),
@@ -356,7 +421,7 @@ export function createCompatRouter(pool) {
         bookingDate,
         startTime: String(ctx.start_time).slice(0, 5),
         endTime: String(ctx.end_time).slice(0, 5),
-        totalPrice: pitchPrice,
+        totalPrice: pitchPrice + servicesTotal,
         depositAmount,
         status: b.status,
         expiresAt: b.expires_at,
@@ -551,6 +616,12 @@ export function createCompatRouter(pool) {
       const venueId = Number(req.params.venueId);
       const { name, pitchType, isActive = true, slotPrices = [] } = req.body;
       const created = await withTransaction(pool, async (client) => {
+        const { rows: own } = await client.query(
+          `SELECT complex_id FROM pitch_complexes WHERE complex_id = $1 AND owner_user_id = $2`,
+          [venueId, req.user.userId]
+        );
+        if (own.length === 0) throw new AppError(403, "FORBIDDEN", "Không có quyền trên cụm sân này");
+
         const { rows: pRows } = await client.query(
           `INSERT INTO pitches (complex_id, pitch_name, pitch_type, surface_type, deposit_amount, status)
            VALUES ($1, $2, $3, 'Cỏ nhân tạo', 200000, $4)
@@ -559,23 +630,13 @@ export function createCompatRouter(pool) {
         );
         const pitch = pRows[0];
         const { rows: tsRows } = await client.query("SELECT time_slot_id FROM time_slots ORDER BY start_time ASC");
-        const slotIds = [];
-        const dows = [];
-        const prices = [];
-        for (let idx = 0; idx < tsRows.length; idx++) {
-          const sp = slotPrices[idx] || {};
-          for (let dow = 1; dow <= 7; dow++) {
-            slotIds.push(Number(tsRows[idx].time_slot_id));
-            dows.push(dow);
-            prices.push(dow >= 6 ? Number(sp.weekendPrice || 600000) : Number(sp.weekdayPrice || 450000));
-          }
-        }
+        const { dows, slotIds, prices } = buildWeeklySlotPriceArrays(tsRows, slotPrices);
         if (slotIds.length > 0) {
           await client.query(
             `INSERT INTO pitch_weekly_slots (pitch_id, day_of_week, time_slot_id, price, is_active)
              SELECT $1, u.dow, u.slot_id, u.price, TRUE
              FROM UNNEST($2::smallint[], $3::bigint[], $4::numeric[]) AS u(dow, slot_id, price)
-             ON CONFLICT DO NOTHING`,
+             ON CONFLICT (pitch_id, day_of_week, time_slot_id) DO UPDATE SET price = EXCLUDED.price`,
             [pitch.pitch_id, dows, slotIds, prices]
           );
         }
@@ -599,35 +660,35 @@ export function createCompatRouter(pool) {
       const { name, pitchType, isActive, slotPrices = [] } = req.body;
       const updated = await withTransaction(pool, async (client) => {
         const { rows } = await client.query(
-          `UPDATE pitches
-           SET pitch_name = COALESCE($1, pitch_name),
-               pitch_type = COALESCE($2, pitch_type),
-               status = COALESCE($3, status),
+          `UPDATE pitches p
+           SET pitch_name = COALESCE($1, p.pitch_name),
+               pitch_type = COALESCE($2, p.pitch_type),
+               status = COALESCE($3, p.status),
                updated_at = CURRENT_TIMESTAMP
-           WHERE pitch_id = $4 RETURNING *`,
-          [name || null, pitchType ? mapPitchTypeToDb(pitchType) : null, isActive === undefined ? null : isActive ? "ACTIVE" : "INACTIVE", pitchId]
+           FROM pitch_complexes pc
+           WHERE p.pitch_id = $4 AND pc.complex_id = p.complex_id AND pc.owner_user_id = $5
+           RETURNING p.*`,
+          [
+            name || null,
+            pitchType ? mapPitchTypeToDb(pitchType) : null,
+            isActive === undefined ? null : isActive ? "ACTIVE" : "INACTIVE",
+            pitchId,
+            req.user.userId,
+          ]
         );
-        if (rows.length === 0) throw new AppError(404, "NOT_FOUND", "Không tìm thấy sân");
-        const { rows: tsRows } = await client.query("SELECT time_slot_id FROM time_slots ORDER BY start_time ASC");
-        const slotIds = [];
-        const dows = [];
-        const prices = [];
-        for (let idx = 0; idx < Math.min(slotPrices.length, tsRows.length); idx++) {
-          const sp = slotPrices[idx];
-          for (let dow = 1; dow <= 7; dow++) {
-            slotIds.push(Number(tsRows[idx].time_slot_id));
-            dows.push(dow);
-            prices.push(dow >= 6 ? Number(sp.weekendPrice ?? sp.weekdayPrice ?? 500000) : Number(sp.weekdayPrice ?? 400000));
+        if (rows.length === 0) throw new AppError(404, "NOT_FOUND", "Không tìm thấy sân hoặc không có quyền");
+        if (Array.isArray(slotPrices) && slotPrices.length > 0) {
+          const { rows: tsRows } = await client.query("SELECT time_slot_id FROM time_slots ORDER BY start_time ASC");
+          const { dows, slotIds, prices } = buildWeeklySlotPriceArrays(tsRows, slotPrices);
+          if (slotIds.length > 0) {
+            await client.query(
+              `INSERT INTO pitch_weekly_slots (pitch_id, day_of_week, time_slot_id, price, is_active)
+               SELECT $1, u.dow, u.slot_id, u.price, TRUE
+               FROM UNNEST($2::smallint[], $3::bigint[], $4::numeric[]) AS u(dow, slot_id, price)
+               ON CONFLICT (pitch_id, day_of_week, time_slot_id) DO UPDATE SET price = EXCLUDED.price`,
+              [pitchId, dows, slotIds, prices]
+            );
           }
-        }
-        if (slotIds.length > 0) {
-          await client.query(
-            `INSERT INTO pitch_weekly_slots (pitch_id, day_of_week, time_slot_id, price, is_active)
-             SELECT $1, u.dow, u.slot_id, u.price, TRUE
-             FROM UNNEST($2::smallint[], $3::bigint[], $4::numeric[]) AS u(dow, slot_id, price)
-             ON CONFLICT (pitch_id, day_of_week, time_slot_id) DO UPDATE SET price = EXCLUDED.price`,
-            [pitchId, dows, slotIds, prices]
-          );
         }
         return {
           id: Number(rows[0].pitch_id),
@@ -670,6 +731,107 @@ export function createCompatRouter(pool) {
     }
   });
 
+  // POST /api/v1/admin/pitches/:pitchId/block-slot -> lock slot for maintenance
+  router.post("/admin/pitches/:pitchId/block-slot", requireAuth, requireRole("PITCH_OWNER"), async (req, res, next) => {
+    try {
+      const pitchId = Number(req.params.pitchId);
+      const blockDate = String(req.body?.blockDate || "");
+      const timeSlotId = Number(req.body?.timeSlotId);
+      const reason = String(req.body?.reason || "Bảo trì sân").trim() || "Bảo trì sân";
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(blockDate) || !Number.isInteger(timeSlotId) || timeSlotId <= 0) {
+        throw new AppError(400, "INVALID_INPUT", "Thiếu ngày hoặc khung giờ hợp lệ");
+      }
+
+      const block = await withTransaction(pool, async (client) => {
+        const { rows: own } = await client.query(
+          `SELECT p.pitch_id, pc.owner_user_id
+           FROM pitches p
+           JOIN pitch_complexes pc ON pc.complex_id = p.complex_id
+           WHERE p.pitch_id = $1`,
+          [pitchId]
+        );
+        if (own.length === 0) throw new AppError(404, "PITCH_NOT_FOUND", "Không tìm thấy sân bóng");
+        if (Number(own[0].owner_user_id) !== req.user.userId) {
+          throw new AppError(403, "FORBIDDEN", "Không có quyền khóa ca trên sân của chủ sân khác");
+        }
+
+        const { rows: activeBookings } = await client.query(
+          `SELECT booking_id FROM bookings
+           WHERE pitch_id = $1 AND booking_date = $2::date AND time_slot_id = $3
+             AND status IN ('PENDING', 'WAITING_FOR_DEPOSIT', 'CONFIRMED', 'COMPLETED', 'NO_SHOW')`,
+          [pitchId, blockDate, timeSlotId]
+        );
+        if (activeBookings.length > 0) {
+          throw new AppError(409, "SLOT_ALREADY_BOOKED", "Không thể khóa vì khung giờ đã có đơn đặt sân");
+        }
+
+        const { rows: bRows } = await client.query(
+          `INSERT INTO pitch_slot_blocks (pitch_id, block_date, time_slot_id, reason, created_by)
+           VALUES ($1, $2::date, $3, $4, $5)
+           ON CONFLICT (pitch_id, block_date, time_slot_id)
+           DO UPDATE SET reason = EXCLUDED.reason, created_by = EXCLUDED.created_by
+           RETURNING *`,
+          [pitchId, blockDate, timeSlotId, reason, req.user.userId]
+        );
+        await client.query(
+          `INSERT INTO audit_logs (actor_user_id, action, entity_type, entity_id, reason)
+           VALUES ($1, 'BLOCK_SLOT', 'PITCH_SLOT_BLOCK', $2, $3)`,
+          [req.user.userId, bRows[0].slot_block_id, `Khóa ca ${blockDate} (slot #${timeSlotId}): ${reason}`]
+        );
+        return bRows[0];
+      });
+
+      return res.status(201).json({ success: true, data: block });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  // DELETE /api/v1/admin/pitches/:pitchId/block-slot -> unlock maintenance slot
+  router.delete("/admin/pitches/:pitchId/block-slot", requireAuth, requireRole("PITCH_OWNER"), async (req, res, next) => {
+    try {
+      const pitchId = Number(req.params.pitchId);
+      const blockDate = String(req.query?.blockDate || req.body?.blockDate || "");
+      const timeSlotId = Number(req.query?.timeSlotId || req.body?.timeSlotId);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(blockDate) || !Number.isInteger(timeSlotId) || timeSlotId <= 0) {
+        throw new AppError(400, "INVALID_INPUT", "Thiếu ngày hoặc khung giờ hợp lệ");
+      }
+
+      await withTransaction(pool, async (client) => {
+        const { rows: own } = await client.query(
+          `SELECT p.pitch_id, pc.owner_user_id
+           FROM pitches p
+           JOIN pitch_complexes pc ON pc.complex_id = p.complex_id
+           WHERE p.pitch_id = $1`,
+          [pitchId]
+        );
+        if (own.length === 0) throw new AppError(404, "PITCH_NOT_FOUND", "Không tìm thấy sân bóng");
+        if (Number(own[0].owner_user_id) !== req.user.userId) {
+          throw new AppError(403, "FORBIDDEN", "Không có quyền mở khóa ca trên sân của chủ sân khác");
+        }
+
+        const { rows: delRows } = await client.query(
+          `DELETE FROM pitch_slot_blocks
+           WHERE pitch_id = $1 AND block_date = $2::date AND time_slot_id = $3
+           RETURNING slot_block_id`,
+          [pitchId, blockDate, timeSlotId]
+        );
+        if (delRows.length === 0) {
+          throw new AppError(404, "BLOCK_NOT_FOUND", "Không tìm thấy ca đang khóa bảo trì");
+        }
+        await client.query(
+          `INSERT INTO audit_logs (actor_user_id, action, entity_type, entity_id, reason)
+           VALUES ($1, 'UNBLOCK_SLOT', 'PITCH_SLOT_BLOCK', $2, $3)`,
+          [req.user.userId, delRows[0].slot_block_id, `Mở khóa ca ${blockDate} (slot #${timeSlotId})`]
+        );
+      });
+
+      return res.json({ success: true });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
   router.get("/owner/pitches/:pitchId/slot-blocks", requireAuth, requireRole("PITCH_OWNER"), async (req, res, next) => {
     try {
       const { rows } = await pool.query(
@@ -680,6 +842,107 @@ export function createCompatRouter(pool) {
         [Number(req.params.pitchId)]
       );
       return res.json({ success: true, data: rows });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  // POST /api/v1/admin/pitches/:pitchId/block-slot -> lock slot for maintenance
+  router.post("/admin/pitches/:pitchId/block-slot", requireAuth, requireRole("PITCH_OWNER"), async (req, res, next) => {
+    try {
+      const pitchId = Number(req.params.pitchId);
+      const blockDate = String(req.body?.blockDate || "");
+      const timeSlotId = Number(req.body?.timeSlotId);
+      const reason = String(req.body?.reason || "Bảo trì sân").trim() || "Bảo trì sân";
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(blockDate) || !Number.isInteger(timeSlotId) || timeSlotId <= 0) {
+        throw new AppError(400, "INVALID_INPUT", "Thiếu ngày hoặc khung giờ hợp lệ");
+      }
+
+      const block = await withTransaction(pool, async (client) => {
+        const { rows: own } = await client.query(
+          `SELECT p.pitch_id, pc.owner_user_id
+           FROM pitches p
+           JOIN pitch_complexes pc ON pc.complex_id = p.complex_id
+           WHERE p.pitch_id = $1`,
+          [pitchId]
+        );
+        if (own.length === 0) throw new AppError(404, "PITCH_NOT_FOUND", "Không tìm thấy sân bóng");
+        if (Number(own[0].owner_user_id) !== req.user.userId) {
+          throw new AppError(403, "FORBIDDEN", "Không có quyền khóa ca trên sân của chủ sân khác");
+        }
+
+        const { rows: activeBookings } = await client.query(
+          `SELECT booking_id FROM bookings
+           WHERE pitch_id = $1 AND booking_date = $2::date AND time_slot_id = $3
+             AND status IN ('PENDING', 'WAITING_FOR_DEPOSIT', 'CONFIRMED', 'COMPLETED', 'NO_SHOW')`,
+          [pitchId, blockDate, timeSlotId]
+        );
+        if (activeBookings.length > 0) {
+          throw new AppError(409, "SLOT_ALREADY_BOOKED", "Không thể khóa vì khung giờ đã có đơn đặt sân");
+        }
+
+        const { rows: bRows } = await client.query(
+          `INSERT INTO pitch_slot_blocks (pitch_id, block_date, time_slot_id, reason, created_by)
+           VALUES ($1, $2::date, $3, $4, $5)
+           ON CONFLICT (pitch_id, block_date, time_slot_id)
+           DO UPDATE SET reason = EXCLUDED.reason, created_by = EXCLUDED.created_by
+           RETURNING *`,
+          [pitchId, blockDate, timeSlotId, reason, req.user.userId]
+        );
+        await client.query(
+          `INSERT INTO audit_logs (actor_user_id, action, entity_type, entity_id, reason)
+           VALUES ($1, 'BLOCK_SLOT', 'PITCH_SLOT_BLOCK', $2, $3)`,
+          [req.user.userId, bRows[0].slot_block_id, `Khóa ca ${blockDate} (slot #${timeSlotId}): ${reason}`]
+        );
+        return bRows[0];
+      });
+
+      return res.status(201).json({ success: true, data: block });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  // DELETE /api/v1/admin/pitches/:pitchId/block-slot -> unlock maintenance slot
+  router.delete("/admin/pitches/:pitchId/block-slot", requireAuth, requireRole("PITCH_OWNER"), async (req, res, next) => {
+    try {
+      const pitchId = Number(req.params.pitchId);
+      const blockDate = String(req.query?.blockDate || req.body?.blockDate || "");
+      const timeSlotId = Number(req.query?.timeSlotId || req.body?.timeSlotId);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(blockDate) || !Number.isInteger(timeSlotId) || timeSlotId <= 0) {
+        throw new AppError(400, "INVALID_INPUT", "Thiếu ngày hoặc khung giờ hợp lệ");
+      }
+
+      await withTransaction(pool, async (client) => {
+        const { rows: own } = await client.query(
+          `SELECT p.pitch_id, pc.owner_user_id
+           FROM pitches p
+           JOIN pitch_complexes pc ON pc.complex_id = p.complex_id
+           WHERE p.pitch_id = $1`,
+          [pitchId]
+        );
+        if (own.length === 0) throw new AppError(404, "PITCH_NOT_FOUND", "Không tìm thấy sân bóng");
+        if (Number(own[0].owner_user_id) !== req.user.userId) {
+          throw new AppError(403, "FORBIDDEN", "Không có quyền mở khóa ca trên sân của chủ sân khác");
+        }
+
+        const { rows: delRows } = await client.query(
+          `DELETE FROM pitch_slot_blocks
+           WHERE pitch_id = $1 AND block_date = $2::date AND time_slot_id = $3
+           RETURNING slot_block_id`,
+          [pitchId, blockDate, timeSlotId]
+        );
+        if (delRows.length === 0) {
+          throw new AppError(404, "BLOCK_NOT_FOUND", "Không tìm thấy ca đang khóa bảo trì");
+        }
+        await client.query(
+          `INSERT INTO audit_logs (actor_user_id, action, entity_type, entity_id, reason)
+           VALUES ($1, 'UNBLOCK_SLOT', 'PITCH_SLOT_BLOCK', $2, $3)`,
+          [req.user.userId, delRows[0].slot_block_id, `Mở khóa ca ${blockDate} (slot #${timeSlotId})`]
+        );
+      });
+
+      return res.json({ success: true });
     } catch (err) {
       return next(err);
     }
@@ -975,31 +1238,7 @@ export function createCompatRouter(pool) {
           throw new AppError(409, "INVALID_STATUS", "Không thể chốt hóa đơn cho đơn đã hủy hoặc hết hạn");
         }
 
-        let newServicesTotal = 0;
-        for (const item of servicesInput) {
-          const serviceId = Number(item?.serviceId);
-          const qty = Number(item?.quantity || 0);
-          if (!serviceId || qty <= 0) continue;
-
-          const { rows: svcRows } = await client.query(
-            `SELECT service_id, name, unit, price FROM venue_services
-             WHERE service_id = $1 AND complex_id = $2 AND status = 'ACTIVE'`,
-            [serviceId, Number(b.complex_id)]
-          );
-          if (svcRows.length === 0) {
-            throw new AppError(400, "INVALID_SERVICE", `Dịch vụ #${serviceId} không hợp lệ cho cụm sân này`);
-          }
-          const svc = svcRows[0];
-          const unitPrice = Number(svc.price);
-          const lineTotal = unitPrice * qty;
-          newServicesTotal += lineTotal;
-
-          await client.query(
-            `INSERT INTO booking_services (booking_id, service_id, service_name, unit, unit_price, quantity, total_price)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-            [bookingId, serviceId, svc.name, svc.unit, unitPrice, qty, lineTotal]
-          );
-        }
+        const newServicesTotal = await insertBookingServices(client, bookingId, b.complex_id, servicesInput);
 
         const depositPaid = b.status === "CONFIRMED" || b.status === "COMPLETED" ? Number(b.deposit_amount || 0) : 0;
         const remainingPitchAmount = Math.max(0, Number(b.pitch_price) - depositPaid);
@@ -1088,7 +1327,7 @@ export function createCompatRouter(pool) {
       const [{ rows: summary }, { rows: perf }] = await Promise.all([
         pool.query(
           `SELECT
-             COALESCE(SUM(CASE WHEN b.status IN ('CONFIRMED','COMPLETED') THEN b.pitch_price ELSE 0 END), 0)::float AS total_revenue,
+             COALESCE(SUM(CASE WHEN b.status IN ('CONFIRMED','COMPLETED') THEN b.pitch_price + COALESCE((SELECT SUM(bs.total_price) FROM booking_services bs WHERE bs.booking_id = b.booking_id), 0) ELSE 0 END), 0)::float AS total_revenue,
              COUNT(b.booking_id)::int AS total_bookings,
              COUNT(b.booking_id) FILTER (WHERE b.status IN ('CANCELLED','REJECTED','EXPIRED'))::int AS canceled_bookings,
              COUNT(DISTINCT b.client_user_id)::int AS unique_customers
@@ -1102,7 +1341,7 @@ export function createCompatRouter(pool) {
         pool.query(
           `SELECT p.pitch_id AS "pitchId", p.pitch_name AS "pitchName",
                   COUNT(b.booking_id) FILTER (WHERE b.status IN ('CONFIRMED','COMPLETED','WAITING_FOR_DEPOSIT'))::int AS "bookingCount",
-                  COALESCE(SUM(CASE WHEN b.status IN ('CONFIRMED','COMPLETED') THEN b.pitch_price ELSE 0 END), 0)::float AS revenue
+                  COALESCE(SUM(CASE WHEN b.status IN ('CONFIRMED','COMPLETED') THEN b.pitch_price + COALESCE((SELECT SUM(bs.total_price) FROM booking_services bs WHERE bs.booking_id = b.booking_id), 0) ELSE 0 END), 0)::float AS revenue
            FROM pitches p
            JOIN pitch_complexes pc ON pc.complex_id = p.complex_id
            LEFT JOIN bookings b ON b.pitch_id = p.pitch_id
