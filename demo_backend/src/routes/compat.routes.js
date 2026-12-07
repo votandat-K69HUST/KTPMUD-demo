@@ -44,9 +44,35 @@ function buildWeeklySlotPriceArrays(tsRows, slotPrices = []) {
   return { dows, slotIds, prices };
 }
 
+function mapAddOnRow(a) {
+  const price = Number(a.price ?? a.unit_price ?? 0);
+  const quantity = Number(a.quantity ?? 0);
+  const totalPrice = Number(a.totalPrice ?? a.total_price ?? price * quantity);
+  const serviceName = a.serviceName ?? a.name ?? a.service_name ?? "";
+  return {
+    id: Number(a.id ?? a.booking_service_id),
+    serviceId: Number(a.serviceId ?? a.service_id),
+    serviceName,
+    name: serviceName,
+    unit: a.unit || "lượt",
+    price,
+    quantity,
+    totalPrice,
+  };
+}
+
+function formatMonthLabel(monthKey) {
+  const [year, month] = String(monthKey || "").split("-");
+  if (!year || !month) return String(monthKey || "");
+  return `T${Number(month)}/${year}`;
+}
+
 async function insertBookingServices(client, bookingId, complexId, servicesInput) {
-  if (!Array.isArray(servicesInput) || servicesInput.length === 0) return 0;
+  if (!Array.isArray(servicesInput) || servicesInput.length === 0) {
+    return { total: 0, items: [] };
+  }
   let total = 0;
+  const items = [];
   for (const item of servicesInput) {
     const serviceId = Number(item?.serviceId);
     const qty = Number(item?.quantity || 0);
@@ -65,13 +91,25 @@ async function insertBookingServices(client, bookingId, complexId, servicesInput
     const lineTotal = unitPrice * qty;
     total += lineTotal;
 
-    await client.query(
+    const { rows: insRows } = await client.query(
       `INSERT INTO booking_services (booking_id, service_id, service_name, unit, unit_price, quantity, total_price)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       RETURNING booking_service_id`,
       [bookingId, serviceId, svc.name, svc.unit, unitPrice, qty, lineTotal]
     );
+    items.push(
+      mapAddOnRow({
+        id: insRows[0]?.booking_service_id || serviceId,
+        serviceId,
+        serviceName: svc.name,
+        unit: svc.unit,
+        price: unitPrice,
+        quantity: qty,
+        totalPrice: lineTotal,
+      })
+    );
   }
-  return total;
+  return { total, items };
 }
 
 export function createCompatRouter(pool) {
@@ -359,7 +397,7 @@ export function createCompatRouter(pool) {
       const depositAmount = Math.min(Number(ctx.deposit_amount || Math.round(pitchPrice * 0.3)), pitchPrice);
       const bookingCode = `SB-${bookingDate.replace(/-/g, "")}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
 
-      const { b, servicesTotal } = await withTransaction(pool, async (client) => {
+      const { b, servicesTotal, addOns } = await withTransaction(pool, async (client) => {
         const { rows: bRows } = await client.query(
           `WITH inserted AS (
              INSERT INTO bookings (
@@ -402,13 +440,13 @@ export function createCompatRouter(pool) {
           ]
         );
         const insertedBooking = bRows[0];
-        const svcTotal = await insertBookingServices(
+        const svcResult = await insertBookingServices(
           client,
           Number(insertedBooking.booking_id),
           ctx.complex_id,
           servicesInput
         );
-        return { b: insertedBooking, servicesTotal: svcTotal };
+        return { b: insertedBooking, servicesTotal: svcResult.total, addOns: svcResult.items };
       });
 
       return res.status(201).json({
@@ -421,8 +459,11 @@ export function createCompatRouter(pool) {
         bookingDate,
         startTime: String(ctx.start_time).slice(0, 5),
         endTime: String(ctx.end_time).slice(0, 5),
+        pitchPrice,
+        serviceTotal: servicesTotal,
         totalPrice: pitchPrice + servicesTotal,
         depositAmount,
+        addOns,
         status: b.status,
         expiresAt: b.expires_at,
         bankName: b.bank_name_snapshot,
@@ -965,19 +1006,39 @@ export function createCompatRouter(pool) {
                 b.booking_date::text AS "bookingDate",
                 ts.start_time::text AS "startTime",
                 ts.end_time::text AS "endTime",
+                b.pitch_price::float AS "pitchPrice",
+                COALESCE((SELECT SUM(bs.total_price) FROM booking_services bs WHERE bs.booking_id = b.booking_id), 0)::float AS "serviceTotal",
                 (b.pitch_price + COALESCE((SELECT SUM(bs.total_price) FROM booking_services bs WHERE bs.booking_id = b.booking_id), 0))::float AS "totalPrice",
                 b.deposit_amount::float AS "depositAmount",
                 b.status,
                 b.expires_at AS "expiresAt",
                 bdr.reported_amount::float AS "reportedAmount",
-                bdr.status AS "depositReportStatus"
+                bdr.status AS "depositReportStatus",
+                bdr.client_message AS "depositNote",
+                COALESCE(NULLIF(BTRIM(b.client_note), ''), bdr.client_message) AS "clientNote",
+                COALESCE((
+                  SELECT json_agg(
+                    json_build_object(
+                      'id', bs.booking_service_id,
+                      'serviceId', bs.service_id,
+                      'serviceName', bs.service_name,
+                      'name', bs.service_name,
+                      'unit', bs.unit,
+                      'price', bs.unit_price::float,
+                      'quantity', bs.quantity,
+                      'totalPrice', bs.total_price::float
+                    ) ORDER BY bs.booking_service_id ASC
+                  )
+                  FROM booking_services bs
+                  WHERE bs.booking_id = b.booking_id
+                ), '[]'::json) AS "addOns"
          FROM bookings b
          JOIN pitches p ON p.pitch_id = b.pitch_id
          JOIN pitch_complexes pc ON pc.complex_id = p.complex_id
          JOIN time_slots ts ON ts.time_slot_id = b.time_slot_id
          JOIN users u ON u.user_id = b.client_user_id
          LEFT JOIN LATERAL (
-           SELECT reported_amount, status
+           SELECT reported_amount, status, client_message
            FROM booking_deposit_reports
            WHERE booking_id = b.booking_id
            ORDER BY created_at DESC
@@ -989,7 +1050,17 @@ export function createCompatRouter(pool) {
          LIMIT 200`,
         [req.user.userId, venueId]
       );
-      const content = rows.map((r) => ({ ...r, id: Number(r.id) }));
+      const content = rows.map((r) => ({
+        ...r,
+        id: Number(r.id),
+        pitchPrice: Number(r.pitchPrice),
+        serviceTotal: Number(r.serviceTotal || 0),
+        totalPrice: Number(r.totalPrice),
+        depositAmount: Number(r.depositAmount),
+        depositNote: r.depositNote || null,
+        clientNote: r.clientNote || null,
+        addOns: Array.isArray(r.addOns) ? r.addOns.map(mapAddOnRow) : [],
+      }));
       return res.json({ content, totalPages: 1, totalElements: content.length });
     } catch (err) {
       return next(err);
@@ -1061,36 +1132,41 @@ export function createCompatRouter(pool) {
     try {
       const { rows } = await pool.query(
         `SELECT b.*, p.pitch_name, pc.complex_id, pc.complex_name, ts.start_time, ts.end_time,
-                u.full_name AS customer_name, u.phone AS customer_phone, u.email AS customer_email
+                u.full_name AS customer_name, u.phone AS customer_phone, u.email AS customer_email,
+                bdr.reported_amount, bdr.status AS deposit_report_status, bdr.client_message AS deposit_note
          FROM bookings b
          JOIN pitches p ON p.pitch_id = b.pitch_id
          JOIN pitch_complexes pc ON pc.complex_id = p.complex_id
          JOIN time_slots ts ON ts.time_slot_id = b.time_slot_id
          JOIN users u ON u.user_id = b.client_user_id
+         LEFT JOIN LATERAL (
+           SELECT reported_amount, status, client_message
+           FROM booking_deposit_reports
+           WHERE booking_id = b.booking_id
+           ORDER BY created_at DESC
+           LIMIT 1
+         ) bdr ON TRUE
          WHERE b.booking_id = $1 AND pc.owner_user_id = $2`,
         [Number(req.params.bookingId), req.user.userId]
       );
       if (rows.length === 0) throw new AppError(404, "NOT_FOUND", "Không tìm thấy đơn đặt sân");
       const b = rows[0];
       const { rows: addonRows } = await pool.query(
-        `SELECT booking_service_id AS id, service_id AS "serviceId", service_name AS name,
+        `SELECT booking_service_id AS id, service_id AS "serviceId", service_name AS "serviceName",
                 unit, unit_price AS price, quantity, total_price AS "totalPrice"
          FROM booking_services
          WHERE booking_id = $1
          ORDER BY booking_service_id ASC`,
         [Number(b.booking_id)]
       );
-      const addOns = addonRows.map((a) => ({
-        id: Number(a.id),
-        serviceId: Number(a.serviceId),
-        name: a.name,
-        unit: a.unit,
-        price: Number(a.price),
-        quantity: Number(a.quantity),
-        totalPrice: Number(a.totalPrice),
-      }));
+      const addOns = addonRows.map(mapAddOnRow);
+      const serviceTotal = addOns.reduce((sum, a) => sum + a.totalPrice, 0);
+      const pitchPrice = Number(b.pitch_price);
+      const depositNote = b.deposit_note || null;
+      const clientNote = (b.client_note && String(b.client_note).trim()) || depositNote || null;
       return res.json({
         id: Number(b.booking_id),
+        bookingCode: b.booking_code,
         venueId: Number(b.complex_id),
         venueName: b.complex_name,
         pitchName: b.pitch_name,
@@ -1101,9 +1177,15 @@ export function createCompatRouter(pool) {
         customerName: b.customer_name,
         customerPhone: b.customer_phone,
         customerEmail: b.customer_email,
-        totalPrice: Number(b.pitch_price),
+        pitchPrice,
+        serviceTotal,
+        totalPrice: pitchPrice + serviceTotal,
         depositAmount: Number(b.deposit_amount),
         paymentStatus: b.status === "CONFIRMED" || b.status === "COMPLETED" ? "PAID" : "PENDING",
+        reportedAmount: b.reported_amount !== null && b.reported_amount !== undefined ? Number(b.reported_amount) : null,
+        depositReportStatus: b.deposit_report_status || null,
+        depositNote,
+        clientNote,
         adminNote: b.owner_note,
         createdAt: b.created_at,
         updatedAt: b.updated_at,
@@ -1220,12 +1302,20 @@ export function createCompatRouter(pool) {
         const { rows } = await client.query(
           `SELECT b.*, p.pitch_name, pc.complex_id, pc.complex_name, pc.owner_user_id,
                   ts.start_time, ts.end_time,
-                  u.full_name AS customer_name, u.phone AS customer_phone, u.email AS customer_email
+                  u.full_name AS customer_name, u.phone AS customer_phone, u.email AS customer_email,
+                  bdr.client_message AS deposit_note
            FROM bookings b
            JOIN pitches p ON p.pitch_id = b.pitch_id
            JOIN pitch_complexes pc ON pc.complex_id = p.complex_id
            JOIN time_slots ts ON ts.time_slot_id = b.time_slot_id
            JOIN users u ON u.user_id = b.client_user_id
+           LEFT JOIN LATERAL (
+             SELECT client_message
+             FROM booking_deposit_reports
+             WHERE booking_id = b.booking_id
+             ORDER BY created_at DESC
+             LIMIT 1
+           ) bdr ON TRUE
            WHERE b.booking_id = $1`,
           [bookingId]
         );
@@ -1238,13 +1328,22 @@ export function createCompatRouter(pool) {
           throw new AppError(409, "INVALID_STATUS", "Không thể chốt hóa đơn cho đơn đã hủy hoặc hết hạn");
         }
 
-        const newServicesTotal = await insertBookingServices(client, bookingId, b.complex_id, servicesInput);
+        const { rows: existingSvcRows } = await client.query(
+          `SELECT COALESCE(SUM(total_price), 0)::float AS total
+           FROM booking_services
+           WHERE booking_id = $1`,
+          [bookingId]
+        );
+        const existingServicesTotal = Number(existingSvcRows[0]?.total || 0);
+        const { total: newServicesTotal } = await insertBookingServices(client, bookingId, b.complex_id, servicesInput);
 
         const depositPaid = b.status === "CONFIRMED" || b.status === "COMPLETED" ? Number(b.deposit_amount || 0) : 0;
-        const remainingPitchAmount = Math.max(0, Number(b.pitch_price) - depositPaid);
-        const settleAmount = remainingPitchAmount + newServicesTotal;
+        const unpaidExistingServices = b.status === "COMPLETED" ? 0 : existingServicesTotal;
+        const settleAmount =
+          Math.max(0, Number(b.pitch_price) + unpaidExistingServices - depositPaid) + newServicesTotal;
 
         if (settleAmount > 0) {
+          const totalSettledServices = unpaidExistingServices + newServicesTotal;
           await client.query(
             `INSERT INTO financial_entries (owner_user_id, booking_id, entry_type, amount, description, recorded_by)
              VALUES ($1, $2, 'RECEIVED', $3, $4, $1)`,
@@ -1252,7 +1351,7 @@ export function createCompatRouter(pool) {
               req.user.userId,
               bookingId,
               settleAmount,
-              `Chốt hóa đơn ${b.booking_code} (${paymentMethod}${newServicesTotal > 0 ? `, dịch vụ ${newServicesTotal.toLocaleString("vi-VN")}đ` : ""})`,
+              `Chốt hóa đơn ${b.booking_code} (${paymentMethod}${totalSettledServices > 0 ? `, dịch vụ ${totalSettledServices.toLocaleString("vi-VN")}đ` : ""})`,
             ]
           );
         }
@@ -1274,7 +1373,7 @@ export function createCompatRouter(pool) {
         );
 
         const { rows: addonRows } = await client.query(
-          `SELECT booking_service_id AS id, service_id AS "serviceId", service_name AS name,
+          `SELECT booking_service_id AS id, service_id AS "serviceId", service_name AS "serviceName",
                   unit, unit_price AS price, quantity, total_price AS "totalPrice"
            FROM booking_services
            WHERE booking_id = $1
@@ -1282,19 +1381,15 @@ export function createCompatRouter(pool) {
           [bookingId]
         );
 
-        const addOns = addonRows.map((a) => ({
-          id: Number(a.id),
-          serviceId: Number(a.serviceId),
-          name: a.name,
-          unit: a.unit,
-          price: Number(a.price),
-          quantity: Number(a.quantity),
-          totalPrice: Number(a.totalPrice),
-        }));
+        const addOns = addonRows.map(mapAddOnRow);
         const totalAddOns = addOns.reduce((sum, a) => sum + a.totalPrice, 0);
+        const pitchPrice = Number(b.pitch_price);
+        const depositNote = b.deposit_note || null;
+        const clientNote = (b.client_note && String(b.client_note).trim()) || depositNote || null;
 
         return {
           id: Number(b.booking_id),
+          bookingCode: b.booking_code,
           venueId: Number(b.complex_id),
           venueName: b.complex_name,
           pitchName: b.pitch_name,
@@ -1305,9 +1400,13 @@ export function createCompatRouter(pool) {
           customerName: b.customer_name,
           customerPhone: b.customer_phone,
           customerEmail: b.customer_email,
-          totalPrice: Number(b.pitch_price) + totalAddOns,
+          pitchPrice,
+          serviceTotal: totalAddOns,
+          totalPrice: pitchPrice + totalAddOns,
           depositAmount: Number(b.deposit_amount),
           paymentStatus: "PAID",
+          depositNote,
+          clientNote,
           adminNote: adminNote ?? b.owner_note,
           createdAt: b.created_at,
           updatedAt: new Date().toISOString(),
@@ -1323,31 +1422,93 @@ export function createCompatRouter(pool) {
 
   router.get("/admin/dashboard/stats", requireAuth, requireRole("PITCH_OWNER"), async (req, res, next) => {
     try {
-      const facilityId = req.query.facilityId && req.query.facilityId !== "ALL" ? Number(req.query.facilityId) : null;
-      const [{ rows: summary }, { rows: perf }] = await Promise.all([
+      const facilityId =
+        req.query.facilityId && req.query.facilityId !== "ALL" && req.query.facilityId !== "all"
+          ? Number(req.query.facilityId)
+          : null;
+      const [{ rows: summary }, { rows: perf }, { rows: svcRows }, { rows: monthlyRows }] = await Promise.all([
         pool.query(
-          `SELECT
-             COALESCE(SUM(CASE WHEN b.status IN ('CONFIRMED','COMPLETED') THEN b.pitch_price + COALESCE((SELECT SUM(bs.total_price) FROM booking_services bs WHERE bs.booking_id = b.booking_id), 0) ELSE 0 END), 0)::float AS total_revenue,
+          `WITH svc_per_booking AS (
+             SELECT bs.booking_id, COALESCE(SUM(bs.total_price), 0) AS service_total
+             FROM booking_services bs
+             GROUP BY bs.booking_id
+           )
+           SELECT
+             COALESCE(SUM(CASE WHEN b.status IN ('CONFIRMED','COMPLETED') THEN b.pitch_price ELSE 0 END), 0)::float AS pitch_revenue,
+             COALESCE(SUM(CASE WHEN b.status IN ('CONFIRMED','COMPLETED') THEN COALESCE(spb.service_total, 0) ELSE 0 END), 0)::float AS service_revenue,
+             COALESCE(SUM(CASE WHEN b.status IN ('CONFIRMED','COMPLETED') THEN b.pitch_price + COALESCE(spb.service_total, 0) ELSE 0 END), 0)::float AS total_revenue,
              COUNT(b.booking_id)::int AS total_bookings,
              COUNT(b.booking_id) FILTER (WHERE b.status IN ('CANCELLED','REJECTED','EXPIRED'))::int AS canceled_bookings,
-             COUNT(DISTINCT b.client_user_id)::int AS unique_customers
+             COUNT(DISTINCT b.client_user_id)::int AS unique_customers,
+             COALESCE(SUM(CASE WHEN b.status IN ('CONFIRMED','COMPLETED') THEN EXTRACT(EPOCH FROM (ts.end_time - ts.start_time)) / 3600.0 ELSE 0 END), 0)::float AS actual_used_hours
            FROM bookings b
            JOIN pitches p ON p.pitch_id = b.pitch_id
            JOIN pitch_complexes pc ON pc.complex_id = p.complex_id
+           JOIN time_slots ts ON ts.time_slot_id = b.time_slot_id
+           LEFT JOIN svc_per_booking spb ON spb.booking_id = b.booking_id
            WHERE pc.owner_user_id = $1
              AND ($2::bigint IS NULL OR pc.complex_id = $2::bigint)`,
           [req.user.userId, facilityId]
         ),
         pool.query(
-          `SELECT p.pitch_id AS "pitchId", p.pitch_name AS "pitchName",
+          `WITH svc_per_booking AS (
+             SELECT bs.booking_id, COALESCE(SUM(bs.total_price), 0) AS service_total
+             FROM booking_services bs
+             GROUP BY bs.booking_id
+           )
+           SELECT p.pitch_id AS "pitchId",
+                  p.pitch_name AS "pitchName",
                   COUNT(b.booking_id) FILTER (WHERE b.status IN ('CONFIRMED','COMPLETED','WAITING_FOR_DEPOSIT'))::int AS "bookingCount",
-                  COALESCE(SUM(CASE WHEN b.status IN ('CONFIRMED','COMPLETED') THEN b.pitch_price + COALESCE((SELECT SUM(bs.total_price) FROM booking_services bs WHERE bs.booking_id = b.booking_id), 0) ELSE 0 END), 0)::float AS revenue
+                  COALESCE(SUM(CASE WHEN b.status IN ('CONFIRMED','COMPLETED') THEN b.pitch_price ELSE 0 END), 0)::float AS "pitchRevenue",
+                  COALESCE(SUM(CASE WHEN b.status IN ('CONFIRMED','COMPLETED') THEN COALESCE(spb.service_total, 0) ELSE 0 END), 0)::float AS "serviceRevenue",
+                  COALESCE(SUM(CASE WHEN b.status IN ('CONFIRMED','COMPLETED') THEN b.pitch_price + COALESCE(spb.service_total, 0) ELSE 0 END), 0)::float AS revenue
            FROM pitches p
            JOIN pitch_complexes pc ON pc.complex_id = p.complex_id
            LEFT JOIN bookings b ON b.pitch_id = p.pitch_id
+           LEFT JOIN svc_per_booking spb ON spb.booking_id = b.booking_id
            WHERE pc.owner_user_id = $1 AND ($2::bigint IS NULL OR pc.complex_id = $2::bigint)
            GROUP BY p.pitch_id, p.pitch_name
-           ORDER BY "bookingCount" DESC`,
+           ORDER BY "bookingCount" DESC, p.pitch_id ASC`,
+          [req.user.userId, facilityId]
+        ),
+        pool.query(
+          `SELECT bs.service_id AS "serviceId",
+                  bs.service_name AS "serviceName",
+                  bs.unit,
+                  COALESCE(SUM(bs.quantity), 0)::int AS "quantitySold",
+                  COALESCE(SUM(bs.total_price), 0)::float AS revenue
+           FROM booking_services bs
+           JOIN bookings b ON b.booking_id = bs.booking_id
+           JOIN pitches p ON p.pitch_id = b.pitch_id
+           JOIN pitch_complexes pc ON pc.complex_id = p.complex_id
+           WHERE pc.owner_user_id = $1
+             AND ($2::bigint IS NULL OR pc.complex_id = $2::bigint)
+             AND b.status IN ('CONFIRMED', 'COMPLETED')
+           GROUP BY bs.service_id, bs.service_name, bs.unit
+           ORDER BY revenue DESC, "quantitySold" DESC, bs.service_id ASC`,
+          [req.user.userId, facilityId]
+        ),
+        pool.query(
+          `WITH svc_per_booking AS (
+             SELECT bs.booking_id, COALESCE(SUM(bs.total_price), 0) AS service_total
+             FROM booking_services bs
+             GROUP BY bs.booking_id
+           )
+           SELECT TO_CHAR(b.booking_date, 'YYYY-MM') AS month,
+                  COALESCE(SUM(CASE WHEN b.status IN ('CONFIRMED','COMPLETED') THEN b.pitch_price ELSE 0 END), 0)::float AS "pitchRevenue",
+                  COALESCE(SUM(CASE WHEN b.status IN ('CONFIRMED','COMPLETED') THEN COALESCE(spb.service_total, 0) ELSE 0 END), 0)::float AS "serviceRevenue",
+                  COALESCE(SUM(CASE WHEN b.status IN ('CONFIRMED','COMPLETED') THEN b.pitch_price + COALESCE(spb.service_total, 0) ELSE 0 END), 0)::float AS "totalRevenue",
+                  COUNT(b.booking_id) FILTER (WHERE b.status IN ('CONFIRMED','COMPLETED'))::int AS "bookingCount"
+           FROM bookings b
+           JOIN pitches p ON p.pitch_id = b.pitch_id
+           JOIN pitch_complexes pc ON pc.complex_id = p.complex_id
+           LEFT JOIN svc_per_booking spb ON spb.booking_id = b.booking_id
+           WHERE pc.owner_user_id = $1
+             AND ($2::bigint IS NULL OR pc.complex_id = $2::bigint)
+           GROUP BY TO_CHAR(b.booking_date, 'YYYY-MM')
+           HAVING COUNT(b.booking_id) FILTER (WHERE b.status IN ('CONFIRMED','COMPLETED')) > 0
+              OR COALESCE(SUM(CASE WHEN b.status IN ('CONFIRMED','COMPLETED') THEN b.pitch_price + COALESCE(spb.service_total, 0) ELSE 0 END), 0) > 0
+           ORDER BY month ASC`,
           [req.user.userId, facilityId]
         ),
       ]);
@@ -1355,14 +1516,42 @@ export function createCompatRouter(pool) {
       const st = summary[0];
       const totalSlots = Math.max(perf.length * 6, 1);
       const occupancyRate = Math.min(100, Math.round((st.total_bookings / totalSlots) * 100));
+      const pitchPerformances = perf.map((item) => ({
+        pitchId: Number(item.pitchId),
+        pitchName: item.pitchName,
+        bookingCount: Number(item.bookingCount),
+        pitchRevenue: Number(item.pitchRevenue || 0),
+        serviceRevenue: Number(item.serviceRevenue || 0),
+        revenue: Number(item.revenue || 0),
+      }));
+      const serviceBreakdown = svcRows.map((item) => ({
+        serviceId: Number(item.serviceId),
+        serviceName: item.serviceName,
+        unit: item.unit || "lượt",
+        quantitySold: Number(item.quantitySold || 0),
+        revenue: Number(item.revenue || 0),
+      }));
+      const monthlyRevenue = monthlyRows.map((item) => ({
+        month: item.month,
+        label: formatMonthLabel(item.month),
+        pitchRevenue: Number(item.pitchRevenue || 0),
+        serviceRevenue: Number(item.serviceRevenue || 0),
+        totalRevenue: Number(item.totalRevenue || 0),
+        bookingCount: Number(item.bookingCount || 0),
+      }));
 
       return res.json({
-        totalRevenue: st.total_revenue,
-        totalBookings: st.total_bookings,
-        canceledBookings: st.canceled_bookings,
-        uniqueCustomers: st.unique_customers,
+        totalRevenue: Number(st.total_revenue || 0),
+        pitchRevenue: Number(st.pitch_revenue || 0),
+        serviceRevenue: Number(st.service_revenue || 0),
+        totalBookings: Number(st.total_bookings || 0),
+        canceledBookings: Number(st.canceled_bookings || 0),
+        uniqueCustomers: Number(st.unique_customers || 0),
         occupancyRate,
-        pitchPerformances: perf,
+        actualUsedHours: Number((st.actual_used_hours || 0).toFixed(1)),
+        pitchPerformances,
+        serviceBreakdown,
+        monthlyRevenue,
       });
     } catch (err) {
       return next(err);
